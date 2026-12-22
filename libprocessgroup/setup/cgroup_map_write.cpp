@@ -25,7 +25,10 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 #include <unistd.h>
+
+#include <cstdio>
 
 #include <android-base/logging.h>
 #include <android-base/strings.h>
@@ -175,6 +178,18 @@ static bool ActivateV2CgroupController(CgroupDescriptor& descriptor) {
     return descriptor.controller()->flags() & CGROUPRC_CONTROLLER_FLAG_OPTIONAL;
 }
 
+static bool IsCpusetV2ModeEnabled() {
+    struct utsname uts;
+    unsigned int major;
+
+    if (uname(&uts) != 0 || std::sscanf(uts.release, "%u", &major) != 1) {
+        LOG(ERROR) << "Could not parse the kernel version from uname";
+        return false;
+    }
+
+    return (major >= 5);
+}
+
 static bool MountV1CgroupController(CgroupDescriptor& descriptor) {
     const CgroupController* controller = descriptor.controller();
 
@@ -184,19 +199,30 @@ static bool MountV1CgroupController(CgroupDescriptor& descriptor) {
         return false;
     }
 
-    std::string options = controller->name();
-
-    if (controller->name() == "cpuset") {
-        // Android depends on the noprefix option for cpuset so that cgroupfs files are not prefixed
-        // with the controller name. For example /dev/cpuset/cpus instead of
-        //                                       /dev/cpuset/cpuset.cpus.
-        // cpuset_v2_mode is required to restore the original cpu mask after a cpu is offlined, and
-        // then onlined in cgroup v1.
-        options += ",noprefix,cpuset_v2_mode";
+    int res;
+    if (IsCpusetV2ModeEnabled()) {
+        std::string options = controller->name();
+        if (controller->name() == "cpuset") {
+            // Android depends on the noprefix option for cpuset so that cgroupfs files are not
+            // prefixed with the controller name. For example /dev/cpuset/cpus instead of
+            //                                                /dev/cpuset/cpuset.cpus.
+            // cpuset_v2_mode is required to restore the original cpu mask after a cpu is offlined,
+            // and then onlined in cgroup v1.
+            options += ",noprefix,cpuset_v2_mode";
+        }
+        res = mount("none", controller->path().c_str(), "cgroup", MS_NODEV | MS_NOEXEC | MS_NOSUID,
+                    options.c_str());
+    } else if (controller->name() == "cpuset") {
+        // mount cpuset none /dev/cpuset nodev noexec nosuid
+        res = mount("none", controller->path().c_str(), controller->name().c_str(),
+                    MS_NODEV | MS_NOEXEC | MS_NOSUID, nullptr);
+    } else {
+        // mount cgroup none <path> nodev noexec nosuid <controller>
+        res = mount("none", controller->path().c_str(), "cgroup", MS_NODEV | MS_NOEXEC | MS_NOSUID,
+                    controller->name().c_str());
     }
 
-    if (mount("none", controller->path().c_str(), "cgroup", MS_NODEV | MS_NOEXEC | MS_NOSUID,
-              options.c_str())) {
+    if (res != 0) {
         if (IsOptionalController(controller)) {
             PLOG(INFO) << "Failed to mount optional controller " << controller->name();
             return true;
@@ -286,8 +312,8 @@ bool CgroupSetup() {
         }
 
         if (!SetupCgroup(descriptor)) {
-            LOG(ERROR) << "Failed to setup " << name << " cgroup";
-            return false;
+            // issue a warning and proceed with the next cgroup
+            LOG(WARNING) << "Failed to setup " << name << " cgroup";
         }
     }
 
