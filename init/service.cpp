@@ -739,12 +739,8 @@ Result<void> Service::Start() {
                          limit_percent_ != -1 || !limit_property_.empty();
         errno = -createProcessGroup(uid(), pid_, use_memcg);
         if (errno != 0) {
-            Result<void> result = cgroups_activated.Write(kActivatingCgroupsFailed);
-            if (!result.has_value()) {
-                return Error() << "Sending notification failed: " << result.error();
-            }
-            return Error() << "createProcessGroup(" << uid() << ", " << pid_ << ", " << use_memcg
-                           << ") failed for service '" << name_ << "': " << strerror(errno);
+            PLOG(ERROR) << "createProcessGroup(" << uid() << ", " << pid_ << ") failed for service '"
+                        << name_ << "'";
         }
 
         // When the blkio controller is mounted in the v1 hierarchy, NormalIoPriority is
